@@ -1,0 +1,304 @@
+//! The whole program against made-up package tools (fake.sh). Nothing real is changed.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+struct World {
+    dir: PathBuf,
+}
+
+static COUNT: AtomicU32 = AtomicU32::new(0);
+
+impl World {
+    fn new() -> World {
+        let dir = std::env::temp_dir().join(format!("tpm-test-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("root/var/cache/xbps")).unwrap();
+        let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake.sh");
+        for t in ["xbps-install", "xbps-query", "xbps-remove", "xbps-pkgdb", "xbps-reconfigure", "xbps-alternatives", "sudo", "flatpak", "mise", "curl"] {
+            symlink(&fake, dir.join("bin").join(t)).unwrap();
+        }
+        // only what the fake tools need, so that nothing real can be reached
+        for t in ["bash", "awk", "sed", "grep", "cat", "head", "mv", "rm", "install", "stdbuf"] {
+            let real = ["/usr/bin", "/bin"].iter().map(|d| PathBuf::from(d).join(t)).find(|p| p.exists()).unwrap();
+            symlink(real, dir.join("bin").join(t)).unwrap();
+        }
+        let w = World { dir };
+        w.put("installed", "glibc 1_1 manual\nlib 1_1 auto\neditor 1_1 manual\n");
+        w.put("repo", "glibc 1_1\nlib 1_1\neditor 1_1\npainter 3_1\nbrush 2_1\nsolo 1_1\n");
+        w.put("deps", "editor needs lib\npainter needs brush\n");
+        w.put("apps", "");
+        w
+    }
+    fn put(&self, name: &str, text: &str) {
+        fs::write(self.dir.join(name), text).unwrap();
+    }
+    fn get(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+    }
+    /// The exit code and everything it printed.
+    fn run(&self, line: &str) -> (i32, String) {
+        let o = Command::new(env!("CARGO_BIN_EXE_tpm"))
+            .args(line.split_whitespace())
+            .env_clear()
+            .env("PATH", self.dir.join("bin"))
+            .env("FAKE", &self.dir)
+            .env("HOME", &self.dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+    }
+    /// In a system of its own, where Flathub and the password play no part.
+    fn root(&self, line: &str) -> (i32, String) {
+        self.run(&format!("--root {} {line}", self.dir.join("root").display()))
+    }
+    fn has(&self, name: &str) -> bool {
+        self.get("installed").lines().any(|l| l.starts_with(&format!("{name} ")))
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn nothing_happens_without_a_yes() {
+    let w = World::new();
+    for line in ["install painter", "remove editor", "install -n painter", "remove -n editor", "install org.fake.Paint"] {
+        let (code, out) = w.run(line);
+        assert!(out.contains("Nothing was changed"), "{line}: {out}");
+        assert_eq!(code, i32::from(!line.contains("-n")), "{line}");
+    }
+    assert!(!w.has("painter") && w.has("editor") && w.get("apps").is_empty());
+    assert!(!w.get("log").contains("sudo"), "asked for a password too early");
+}
+
+#[test]
+fn install_then_undo_puts_everything_back() {
+    let w = World::new();
+    let before = w.get("installed");
+    let (code, out) = w.root("install -y painter");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("With 1 package it needs") && out.contains("brush 2") && out.contains("Done: 2 installed"), "{out}");
+    assert!(w.has("painter") && w.has("brush"));
+    assert!(w.root("history").1.contains("install painter"));
+    let (code, out) = w.root("undo -y");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(w.get("installed"), before);
+    assert_eq!(w.root("undo -y").0, 1);
+}
+
+#[test]
+fn undo_of_a_removal_installs_it_again() {
+    let w = World::new();
+    assert_eq!(w.root("remove -y editor").0, 0);
+    assert!(!w.has("editor"));
+    assert_eq!(w.root("undo -y").0, 0);
+    assert!(w.has("editor"));
+}
+
+#[test]
+fn undo_keeps_what_something_else_needs_now() {
+    let w = World::new();
+    w.root("install -y painter");
+    w.put("deps", "editor needs lib\npainter needs brush\neditor needs brush\n");
+    assert_eq!(w.root("undo -y").0, 0);
+    assert!(!w.has("painter") && w.has("brush"));
+}
+
+#[test]
+fn vital_and_needed_packages_stay() {
+    let w = World::new();
+    let (code, out) = w.root("remove -y glibc");
+    assert_eq!(code, 1);
+    assert!(out.contains("glibc stays"), "{out}");
+    let (code, out) = w.root("remove -y lib");
+    assert_eq!(code, 1);
+    assert!(out.contains("lib is needed by 1 installed package") && out.contains("editor"), "{out}");
+    assert!(w.has("glibc") && w.has("lib"));
+}
+
+#[test]
+fn clean_leaves_what_is_vital_or_needed() {
+    let w = World::new();
+    w.put("installed", "glibc 1_1 auto\nlib 1_1 auto\neditor 1_1 manual\nsolo 1_1 auto\n");
+    w.put("orphans", "glibc lib solo");
+    for f in ["solo-1_1.x86_64.xbps", "solo-0.9_1.x86_64.xbps", "solo-0.9_1.x86_64.xbps.sig2", "notes.txt"] {
+        w.put(&format!("root/var/cache/xbps/{f}"), "x");
+    }
+    let (code, out) = w.root("clean -y");
+    assert_eq!(code, 0, "{out}");
+    assert!(w.has("glibc") && w.has("lib") && !w.has("solo"), "{out}");
+    let mut left: Vec<_> = fs::read_dir(w.dir.join("root/var/cache/xbps")).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["notes.txt", "solo-1_1.x86_64.xbps"]);
+}
+
+#[test]
+fn downloads_go_to_xbps_before_it_starts() {
+    let w = World::new();
+    let (code, out) = w.root("install -y painter");
+    assert_eq!(code, 0);
+    assert!(out.contains("Downloaded 2 packages"), "{out}");
+    assert!(w.dir.join("root/var/cache/xbps/painter-3_1.x86_64.xbps").exists());
+    assert!(w.dir.join("root/var/cache/xbps/brush-2_1.x86_64.xbps.sig2").exists());
+}
+
+#[test]
+fn a_damaged_download_is_fetched_once_more() {
+    let w = World::new();
+    w.put("says-xbps-install", "ERROR: brush-2_1: the RSA signature is not valid!\n");
+    w.put("once", "");
+    let (code, out) = w.root("install -y painter");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Fetching it again") && w.has("painter"));
+    assert!(!w.dir.join("root/var/cache/xbps/brush-2_1.x86_64.xbps").exists());
+    // when it stays damaged, it stops
+    let w = World::new();
+    w.put("says-xbps-install", "ERROR: brush-2_1: the RSA signature is not valid!\n");
+    let (code, out) = w.root("install -y painter");
+    assert_eq!(code, 1);
+    assert!(out.contains("damaged") && !w.has("painter"), "{out}");
+}
+
+#[test]
+fn errors_are_plain() {
+    for (said, plain) in [
+        ("ERROR: failed to fetch file `https://x': No address record", "Check the internet"),
+        ("ERROR: Connection timed out", "did not answer"),
+        ("ERROR: unpack failed: No space left on device", "free space"),
+        ("ERROR: failed to lock pkgdb: Resource temporarily unavailable", "Another install"),
+        ("ERROR: something odd", "something odd"),
+    ] {
+        let w = World::new();
+        w.put("says-xbps-install", said);
+        let (code, out) = w.root("install -y solo");
+        assert_eq!(code, 1);
+        assert!(out.contains(plain), "{said}: {out}");
+        assert!(!w.has("solo") && w.root("history").1.contains("not changed anything"));
+    }
+}
+
+#[test]
+fn a_wrong_password_changes_nothing() {
+    let w = World::new();
+    w.put("no-password", "");
+    let (code, out) = w.run("install -y solo");
+    assert_eq!(code, 1);
+    assert!(out.contains("password was not accepted") && !w.has("solo"), "{out}");
+}
+
+#[test]
+fn names_that_do_not_exist() {
+    let w = World::new();
+    let (code, out) = w.root("install -y paintr");
+    assert_eq!(code, 1);
+    assert!(out.contains("no package called paintr") && out.contains("Did you mean: painter"), "{out}");
+    assert_eq!(w.root("install -y editor").1.trim(), "editor is already installed.");
+    assert_eq!(w.root("remove -y painter").0, 1);
+    assert_eq!(w.root("info nothing").0, 1);
+}
+
+#[test]
+fn update_holds_back_what_waits_and_lets_go_again() {
+    let w = World::new();
+    w.put("repo", "glibc 1_1\nlib 2_1\neditor 1_1\nsolo 2_1\n");
+    w.put("installed", "glibc 1_1 manual\nlib 1_1 auto\neditor 1_1 manual\nsolo 1_1 manual\n");
+    w.put("waiting", "editor-1_1: broken, unresolvable shlib `libnew.so.1'\n");
+    let (code, out) = w.root("update -y");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Wait until their source has caught up"), "{out}");
+    let now = w.get("installed");
+    assert!(now.contains("solo 2_1") && now.contains("lib 1_1"), "{now}");
+    assert!(w.get("held").is_empty(), "still held back: {}", w.get("held"));
+    let (code, out) = w.root("undo -y");
+    assert_eq!(code, 1);
+    assert!(out.contains("cannot go back one by one"), "{out}");
+}
+
+#[test]
+fn a_failed_update_lets_go_too() {
+    let w = World::new();
+    w.put("repo", "lib 2_1\neditor 1_1\nsolo 2_1\n");
+    w.put("installed", "lib 1_1 auto\neditor 1_1 manual\nsolo 1_1 manual\n");
+    w.put("waiting", "editor-1_1: broken, unresolvable shlib `libnew.so.1'\n");
+    w.put("says-xbps-install", "ERROR: Connection timed out");
+    // looking for updates has -n and is not touched by the error above
+    let (code, out) = w.root("update -y");
+    assert_eq!(code, 1, "{out}");
+    assert!(w.get("log").contains("-m hold") && w.get("held").is_empty());
+}
+
+#[test]
+fn reinstall_never_goes_back() {
+    let w = World::new();
+    w.put("installed", "solo 2_1 manual\n");
+    let (code, out) = w.root("reinstall -y solo");
+    assert_eq!(code, 1);
+    assert!(out.contains("2_1 is installed") && w.get("installed").contains("solo 2_1"), "{out}");
+}
+
+#[test]
+fn flathub_apps() {
+    let w = World::new();
+    let (code, out) = w.run("install -y paint");
+    assert_eq!(code, 0, "{out}");
+    assert!(w.get("apps").contains("org.fake.Paint"));
+    assert!(w.run("search draw").1.contains("installed"));
+    assert_eq!(w.run("undo -y").0, 0);
+    assert!(!w.get("apps").contains("org.fake.Paint"));
+    // the short names of toren pkg keep their source
+    assert_eq!(w.run("install -y spotify").0, 0);
+    assert!(w.get("apps").contains("com.spotify.Client"));
+    assert_eq!(w.run("remove -y spotify").0, 0);
+    assert!(!w.get("apps").contains("com.spotify.Client"));
+    assert_eq!(w.run("install -y node").0, 0);
+    assert!(w.get("log").contains("mise use -g node"));
+}
+
+#[test]
+fn a_repository_can_be_chosen() {
+    let w = World::new();
+    assert_eq!(w.root("-repo https://other.invalid/x install -y solo").0, 0);
+    assert!(w.get("log").contains("-i -Rhttps://other.invalid/x"));
+}
+
+#[test]
+fn sources_are_checked() {
+    let w = World::new();
+    assert_eq!(w.root("sources add http://plain.invalid -y").0, 1);
+    let (code, out) = w.root("sources add https://empty.invalid/x -y");
+    assert_eq!(code, 1);
+    assert!(out.contains("not added"), "{out}");
+    assert_eq!(fs::read_dir(w.dir.join("root/etc/xbps.d")).unwrap().count(), 0);
+    assert_eq!(w.root("sources remove https://repo.invalid/voidlinux -y").0, 1);
+}
+
+#[test]
+fn xbps_as_it_is() {
+    let w = World::new();
+    w.run("xbps install -y solo");
+    assert!(w.get("log").contains("sudo xbps-install -y solo"));
+    w.run("xbps query -l");
+    assert!(!w.get("log").contains("sudo xbps-query"));
+    assert_eq!(w.run("xbps ../../bin/sh").0, 2);
+    assert_eq!(w.run("xbps nothing").0, 2);
+}
+
+#[test]
+fn wrong_use_is_explained() {
+    let w = World::new();
+    for line in ["bogus", "install", "info", "info a b", "install --force x", "undo 1 2", "install --from snap x"] {
+        let (code, out) = w.run(line);
+        assert_eq!(code, 2, "{line}: {out}");
+        assert!(out.contains("tpm help"), "{line}");
+    }
+    assert!(w.run("help").1.contains("tpm install NAME"));
+    assert!(w.run("").1.contains("tpm install NAME"));
+}
