@@ -17,12 +17,15 @@ impl World {
         let dir = std::env::temp_dir().join(format!("tpm-test-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::create_dir_all(dir.join("root/var/cache/xbps")).unwrap();
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        fs::create_dir_all(dir.join("root/var/db/xbps")).unwrap();
+        fs::write(dir.join("root/var/db/xbps/pkgdb-0.38.plist"), "").unwrap();
         let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake.sh");
         for t in ["xbps-install", "xbps-query", "xbps-remove", "xbps-pkgdb", "xbps-reconfigure", "xbps-alternatives", "sudo", "flatpak", "mise", "curl"] {
             symlink(&fake, dir.join("bin").join(t)).unwrap();
         }
         // only what the fake tools need, so that nothing real can be reached
-        for t in ["bash", "awk", "sed", "grep", "cat", "head", "mv", "rm", "install", "stdbuf"] {
+        for t in ["bash", "awk", "sed", "grep", "cat", "head", "mv", "rm", "tr", "install", "stdbuf"] {
             let real = ["/usr/bin", "/bin"].iter().map(|d| PathBuf::from(d).join(t)).find(|p| p.exists()).unwrap();
             symlink(real, dir.join("bin").join(t)).unwrap();
         }
@@ -47,6 +50,7 @@ impl World {
             .env("PATH", self.dir.join("bin"))
             .env("FAKE", &self.dir)
             .env("HOME", &self.dir)
+            .env("TMPDIR", self.dir.join("tmp"))
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -214,12 +218,128 @@ fn update_holds_back_what_waits_and_lets_go_again() {
     let (code, out) = w.root("update -y");
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("Wait until their source has caught up"), "{out}");
+    // what is about to change is said before the question
+    assert!(out.contains("solo 2"), "{out}");
     let now = w.get("installed");
     assert!(now.contains("solo 2_1") && now.contains("lib 1_1"), "{now}");
     assert!(w.get("held").is_empty(), "still held back: {}", w.get("held"));
+    assert_eq!(fs::read_dir(w.dir.join("tmp")).unwrap().count(), 0, "the copy is still there");
     let (code, out) = w.root("undo -y");
     assert_eq!(code, 1);
     assert!(out.contains("cannot go back one by one"), "{out}");
+}
+
+#[test]
+fn what_the_person_holds_back_stays_so() {
+    let w = World::new();
+    w.put("repo", "lib 2_1\neditor 1_1\nsolo 2_1\n");
+    w.put("installed", "lib 1_1 auto\neditor 1_1 manual\nsolo 1_1 manual\n");
+    w.put("waiting", "editor-1_1: broken, unresolvable shlib `libnew.so.1'\n");
+    // the owner of the library, which is held back for the update too
+    w.put("held", "lib\n");
+    let (code, out) = w.root("update -y");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(w.get("held"), "lib\n");
+    let now = w.get("installed");
+    assert!(now.contains("solo 2_1") && now.contains("lib 1_1"), "{now}");
+}
+
+#[test]
+fn what_waits_is_left_out_although_others_bring_it() {
+    let w = World::new();
+    // naming glibc to XBPS would bring lib, which has to wait
+    w.put("deps", "lib needs glibc\neditor needs lib\n");
+    w.put("repo", "glibc 2_1\nlib 2_1\neditor 1_1\n");
+    w.put("waiting", "editor-1_1: broken, unresolvable shlib `libnew.so.1'\n");
+    let (code, out) = w.root("update -n");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("glibc 2") && !out.contains("lib 2"), "{out}");
+    assert!(!w.get("log").contains("sudo") && w.get("held").is_empty());
+}
+
+#[test]
+fn what_needs_a_waiting_package_waits_too() {
+    let w = World::new();
+    w.put("repo", "lib 2_1\neditor 2_1\nsolo 2_1\n");
+    w.put("installed", "lib 1_1 auto\neditor 1_1 manual\nother 1_1 manual\nsolo 1_1 manual\n");
+    w.put("asks", "editor asks lib>=2_1\n");
+    w.put("waiting", "other-1_1: broken, unresolvable shlib `libnew.so.1'\nMISSING: lib>=2_1\n");
+    let (code, out) = w.root("update -y");
+    assert_eq!(code, 0, "{out}");
+    let now = w.get("installed");
+    assert!(now.contains("solo 2_1") && now.contains("lib 1_1") && now.contains("editor 1_1"), "{now}");
+}
+
+#[test]
+fn nothing_is_asked_when_all_have_to_wait() {
+    let w = World::new();
+    w.put("repo", "lib 2_1\n");
+    w.put("waiting", "editor-1_1: broken, unresolvable shlib `libnew.so.1'\n");
+    let (code, out) = w.root("update");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("nothing else to update") && !out.contains("Update?"), "{out}");
+}
+
+#[test]
+fn the_package_tools_come_first_and_the_rest_is_shown() {
+    let w = World::new();
+    w.put("repo", "xbps 2_1\nsolo 2_1\n");
+    w.put("installed", "xbps 1_1 manual\nsolo 1_1 manual\n");
+    let (code, out) = w.root("update -n");
+    assert_eq!(code, 0);
+    assert!(out.contains("shown after that") && !out.contains("solo"), "{out}");
+    let (code, out) = w.root("update -y");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("xbps 2") && out.contains("solo 2"), "{out}");
+    assert!(w.get("installed").contains("solo 2_1"));
+}
+
+#[test]
+fn a_held_package_is_named() {
+    let w = World::new();
+    w.put("repo", "solo 2_1\nxbps 2_1\n");
+    w.put("installed", "solo 1_1 manual\n");
+    w.put("held", "solo\n");
+    let (code, out) = w.root("update");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Held back by you: solo") && out.contains("Everything else"), "{out}");
+}
+
+#[test]
+fn an_undo_that_was_cut_off_is_gone_on_with() {
+    let w = World::new();
+    let dir = w.dir.join(".local/state/toren/tpm");
+    fs::create_dir_all(&dir).unwrap();
+    let root = w.dir.join("root");
+    let line = |id: u32, what: &str, added: &str, removed: &str| {
+        format!("{{\"id\":{id},\"time\":1,\"what\":\"{what}\",\"root\":\"{}\",\"source\":\"xbps\",\"added\":[{added}],\"removed\":[{removed}],\"updated\":[],\"snapshot\":\"\"}}\n", root.display())
+    };
+    // solo is gone again, brush is not back yet
+    fs::write(dir.join("history.jsonl"), line(1, "swap", "\"solo\"", "\"brush\"") + &line(2, "undo 1", "", "\"solo\"")).unwrap();
+    let (code, out) = w.root("undo -y");
+    assert_eq!(code, 0, "{out}");
+    assert!(w.has("brush") && !w.has("solo"), "{out}");
+}
+
+#[test]
+fn an_undo_in_two_steps_is_not_undone_again() {
+    let w = World::new();
+    // one change that added a package and removed another
+    let dir = w.dir.join(".local/state/toren/tpm");
+    fs::create_dir_all(&dir).unwrap();
+    let root = w.dir.join("root");
+    let line = format!(
+        "{{\"id\":1,\"time\":1,\"what\":\"swap\",\"root\":\"{}\",\"source\":\"xbps\",\"added\":[\"solo\"],\"removed\":[\"brush\"],\"updated\":[],\"snapshot\":\"\"}}\n",
+        root.display()
+    );
+    fs::write(dir.join("history.jsonl"), line).unwrap();
+    w.put("installed", "glibc 1_1 manual\nsolo 1_1 manual\n");
+    let (code, out) = w.root("undo -y");
+    assert_eq!(code, 0, "{out}");
+    assert!(w.has("brush") && !w.has("solo"));
+    let (code, out) = w.root("undo -y");
+    assert_eq!(code, 1, "{out}");
+    assert!(w.has("brush") && !w.has("solo"), "{out}");
 }
 
 #[test]

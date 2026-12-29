@@ -5,7 +5,8 @@ use crate::history::{self, Change};
 use crate::names::{short, vital, From};
 use crate::run::{args, begin, have, lines, quiet, shown, stopped, Admin, Done};
 use crate::ui::{ask, bold, dim, good, say, size, warn, wrap, Answer, Progress};
-use crate::xbps::{parse_breaks, parse_plan, parse_waiting, source, split, Step, Xbps};
+use crate::trial::Trial;
+use crate::xbps::{parse_breaks, parse_missing, parse_plan, parse_waiting, source, split, wanted_name, Step, Xbps};
 use crate::{fetch, flatpak, look, plain, Opts};
 use std::time::Instant;
 
@@ -158,31 +159,17 @@ fn show_steps(o: &Opts, steps: &[Step], asked: &[String]) {
     }
 }
 
+/// Whether a step puts files on the disk. A held package is in the plan and stays as it is.
+fn unpacks(s: &Step) -> bool {
+    matches!(s.action.as_str(), "install" | "update" | "reinstall" | "downgrade")
+}
+
 /// What a plan adds to the disk, less what it replaces.
 fn disk(x: &Xbps, steps: &[Step]) -> i64 {
-    let old: u64 = steps
-        .iter()
-        .filter(|s| s.action != "install" && s.action != "remove")
-        .map(|s| {
-            // "49MB", as XBPS writes it
-            let v = x.value(&s.name, "installed_size", false);
-            let n: f64 = v.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap_or(0.0);
-            let unit = v.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
-            (n * match unit {
-                "KB" | "kB" => 1024.0,
-                "MB" => 1024.0 * 1024.0,
-                "GB" => 1024.0 * 1024.0 * 1024.0,
-                _ => 1.0,
-            }) as u64
-        })
-        .sum();
-    let new: u64 = steps.iter().filter(|s| s.action != "remove").map(|s| s.installed_size).sum();
-    if old == 0 {
-        return new as i64;
-    }
-    // XBPS rounds the old sizes, so a small difference says nothing
-    let d = new as i64 - old as i64;
-    if d.unsigned_abs() < new / 20 { 0 } else { d }
+    let replaced: std::collections::HashSet<&str> = steps.iter().filter(|s| unpacks(s) && s.action != "install").map(|s| s.name.as_str()).collect();
+    let old: u64 = if replaced.is_empty() { 0 } else { x.sizes(&replaced).values().sum() };
+    let new: u64 = steps.iter().filter(|s| unpacks(s)).map(|s| s.installed_size).sum();
+    new as i64 - old as i64
 }
 
 fn too_big(x: &Xbps, steps: &[Step]) -> Option<String> {
@@ -192,7 +179,8 @@ fn too_big(x: &Xbps, steps: &[Step]) -> Option<String> {
         return None;
     }
     let free = s.f_bavail as u64 * s.f_frsize as u64;
-    let need: u64 = steps.iter().filter(|s| s.action != "remove").map(|s| s.installed_size + s.download).sum();
+    // the old versions make room, as in XBPS's own check
+    let need = disk(x, steps).max(0) as u64 + steps.iter().filter(|s| unpacks(s)).map(|s| s.download).sum::<u64>();
     (need > free).then(|| format!("There is not enough free space: this needs up to {}, and {} is free. Free some with: tpm clean", size(need), size(free)))
 }
 
@@ -595,6 +583,78 @@ fn owners(x: &Xbps, libs: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Packages the person holds back.
+fn held_back(x: &Xbps) -> Vec<String> {
+    x.local(&["-H"]).out.lines().filter_map(|l| split(l.trim()).map(|p| p.0.to_string())).collect()
+}
+
+/// The installed packages that must stay as they are for the rest of an update to go on,
+/// from XBPS's reasons for refusing it. `newest` has the newest lists, and only `x` knows
+/// which package a file is from.
+fn blockers(x: &Xbps, newest: &Xbps, text: &str) -> Vec<String> {
+    let here = x.installed();
+    let names = |d: Done| d.out.lines().filter_map(|l| split(l.trim()).map(|p| p.0.to_string())).collect::<Vec<_>>();
+    let (pkgs, libs) = parse_waiting(text);
+    let mut v = owners(x, &libs);
+    for p in pkgs {
+        if here.contains_key(&p) {
+            v.push(p);
+        } else {
+            // new, and only comes along with an update of these
+            v.extend(names(newest.remote(&["-X", &p])));
+        }
+    }
+    v.extend(parse_breaks(text).into_iter().map(|b| b.0));
+    for m in parse_missing(text) {
+        // the packages whose new version asks for exactly this
+        for n in names(newest.remote(&["-X", wanted_name(&m)])) {
+            if here.contains_key(&n) && newest.remote(&["-x", &n]).out.lines().any(|l| l.trim() == m) {
+                v.push(n);
+            }
+        }
+    }
+    v.retain(|n| here.contains_key(n));
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The update without the packages that have to wait, and those packages. Naming the
+/// others to XBPS is no way to leave some out: it adds all that depend on a name.
+fn without_waiting(x: &Xbps, first: &Done) -> Result<(Vec<Step>, Vec<String>), String> {
+    let mut said = first.all();
+    if parse_waiting(&said).0.is_empty() && parse_breaks(&said).is_empty() && parse_missing(&said).is_empty() {
+        return Err(said);
+    }
+    say(&dim("Some packages have to wait. Planning without them"));
+    let trial = Trial::new(x)?;
+    let theirs = held_back(x);
+    let mut wait: Vec<String> = Vec::new();
+    // Holding one back can stop others that need its new version
+    for _ in 0..20 {
+        let more: Vec<String> = blockers(x, &trial.x, &said).into_iter().filter(|n| !theirs.contains(n) && !wait.contains(n)).collect();
+        if more.is_empty() {
+            break;
+        }
+        let mut v = trial.x.cmd("pkgdb", &["-m", "hold"]);
+        v.extend(more.iter().cloned());
+        let d = quiet(&v);
+        if !d.ok {
+            return Err(d.all());
+        }
+        wait.extend(more);
+        let d = quiet(&trial.x.cmd("install", &["-n", "-u"]));
+        let steps = parse_plan(&d.out);
+        // With little space where the copy is, there is a plan and an error
+        if d.ok || !steps.is_empty() {
+            wait.sort();
+            return Ok((steps, wait));
+        }
+        said = d.all();
+    }
+    Err(said)
+}
+
 /// Holds packages back until it is dropped, also when tpm fails.
 struct Held<'a>(&'a Xbps, Vec<String>);
 
@@ -632,34 +692,45 @@ pub fn update(o: &Opts, names: &[String]) -> i32 {
     let mut wait = Vec::new();
     let mut steps = parse_plan(&d.out);
     if !d.ok {
-        let (pkgs, libs) = parse_waiting(&d.all());
-        if pkgs.is_empty() || !names.is_empty() {
-            plain::explain("Looking for updates", &d.all());
-            return 1;
-        }
         // A repository has not caught up with a new library: the rest can go on
-        wait = pkgs;
-        wait.extend(owners(x, &libs));
-        wait.sort();
-        wait.dedup();
-        steps.retain(|s| !wait.contains(&s.name));
+        let rest = if names.is_empty() { without_waiting(x, &d) } else { Err(d.all()) };
+        (steps, wait) = match rest {
+            Ok(r) => r,
+            Err(said) => {
+                plain::explain("Looking for updates", &said);
+                return 1;
+            }
+        };
+    }
+    let theirs: Vec<String> = steps.iter().filter(|s| s.action == "hold" && !wait.contains(&s.name)).map(|s| s.name.clone()).collect();
+    if names.is_empty() && theirs.iter().any(|n| n == "xbps") {
+        warn("xbps is held back, and XBPS updates nothing else before itself. Let go with: tpm unhold xbps");
+        return 1;
     }
     steps.retain(|s| s.action != "hold");
+    // XBPS plans nothing else until its own new version is there
+    let tools_first = names.is_empty() && steps.iter().any(|s| s.name == "xbps");
     if steps.is_empty() && !o.plan && o.wants(From::Xbps) && !x.broken().is_empty() {
         if let Err(c) = admin(x) {
             return c;
         }
     }
+    if !theirs.is_empty() {
+        say(&dim(&format!("Held back by you: {}. Let go with: tpm unhold {}", theirs.join(" "), theirs.join(" "))));
+    }
     if steps.is_empty() && apps.is_empty() && wait.is_empty() {
-        say(&format!("{} Everything is up to date.", good("Done:")));
+        say(&format!("{} Everything{} is up to date.", good("Done:"), if theirs.is_empty() { "" } else { " else" }));
         return 0;
     }
     show_steps(o, &steps, &[]);
+    if tools_first {
+        say(&dim("The package tools come first. The other updates are shown after that."));
+    }
     if !wait.is_empty() {
         say(&bold("Wait until their source has caught up"));
         say(&wrap(&wait, 2));
     }
-    if !apps.is_empty() {
+    if !apps.is_empty() && !tools_first {
         say(&bold("Update from Flathub"));
         say(&wrap(&apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>(), 2));
     }
@@ -670,12 +741,16 @@ pub fn update(o: &Opts, names: &[String]) -> i32 {
             return 1;
         }
     }
+    if steps.is_empty() && apps.is_empty() {
+        say("There is nothing else to update.");
+        return 0;
+    }
     match agreed(o, "Update?") {
         Ok(true) => {}
         Ok(false) => return 0,
         Err(c) => return c,
     }
-    if !steps.is_empty() || !wait.is_empty() {
+    if !steps.is_empty() {
         let _admin = match admin(x) {
             Ok(a) => a,
             Err(c) => return c,
@@ -705,12 +780,23 @@ pub fn update(o: &Opts, names: &[String]) -> i32 {
             }
         }
         let p = Plan { steps, sync: true };
-        let c = carry_out(o, &p, &["-u"], names, if names.is_empty() { "update" } else { "update some" }, &snapshot);
+        let own = ["xbps".to_string()];
+        let version = || x.installed().remove("xbps").map(|p| p.version);
+        let old = if tools_first { version() } else { None };
+        let c = carry_out(o, &p, &["-u"], if tools_first { &own } else { names }, if names.is_empty() { "update" } else { "update some" }, &snapshot);
         if c != 0 {
             if !snapshot.is_empty() {
                 warn(&format!("To go back to before: sudo toren rollback --system {snapshot}"));
             }
             return c;
+        }
+        if tools_first {
+            if version() == old {
+                warn("xbps is still the old version, so nothing else was updated.");
+                return 1;
+            }
+            drop(held);
+            return update(o, names);
         }
     }
     if !apps.is_empty() {
@@ -781,7 +867,8 @@ pub fn undo(o: &Opts, which: Option<&String>) -> i32 {
     let list: Vec<_> = history::all().into_iter().filter(|e| e.root == o.x.root).collect();
     let entry = match which {
         Some(id) => list.iter().find(|e| e.id.to_string() == *id),
-        None => list.iter().rev().find(|e| !e.undone),
+        // one that was cut off half way is gone on with, not turned round
+        None => list.iter().rev().find(|e| !e.undone && !e.what.starts_with("undo ")),
     };
     let Some(e) = entry else {
         say(if which.is_some() { "The history has no change with that number." } else { "There is nothing to undo." });
@@ -806,8 +893,9 @@ pub fn undo(o: &Opts, which: Option<&String>) -> i32 {
         Ok(true) => {
             history::undone(e.id);
             // the undo itself is not a step to go back from
-            if let Some(last) = history::all().last().filter(|l| l.id > e.id && l.what.starts_with("undo ")) {
-                history::undone(last.id);
+            let own = format!("undo {}", e.id);
+            for l in history::all().iter().filter(|l| l.id > e.id && l.what == own && !l.undone) {
+                history::undone(l.id);
             }
             0
         }
@@ -999,12 +1087,11 @@ fn simple(o: &Opts, tool: &str, flags: &[&str], names: &[String], doing: &str, d
 
 pub fn hold(o: &Opts, names: &[String]) -> i32 {
     if names.is_empty() {
-        let d = o.x.local(&["-H"]);
-        let v: Vec<&str> = d.out.lines().filter_map(|l| split(l.trim()).map(|p| p.0)).collect();
+        let v = held_back(&o.x);
         if v.is_empty() {
             say("No package is held back.");
         }
-        v.into_iter().for_each(say);
+        v.iter().for_each(|n| say(n));
         return 0;
     }
     simple(o, "pkgdb", &["-m", "hold"], names, "Holding back", &format!("Held back from updates: {}. Let go with: tpm unhold {}", names.join(" "), names.join(" ")))

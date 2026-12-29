@@ -113,6 +113,41 @@ pub fn parse_waiting(text: &str) -> (Vec<String>, Vec<String>) {
     (pkgs, libs)
 }
 
+/// What packages of a plan need and cannot get: "foo>=2.0_1".
+pub fn parse_missing(text: &str) -> Vec<String> {
+    let mut v: Vec<String> = text.lines().filter_map(|l| Some(l.split_once("MISSING: ")?.1.trim().to_string())).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The name in "foo>=2.0_1", "foo<3" or "foo-2.0_1".
+pub fn wanted_name(pattern: &str) -> &str {
+    match pattern.find(['<', '>', '=']) {
+        Some(n) => &pattern[..n],
+        None => split(pattern).map_or(pattern, |p| p.0),
+    }
+}
+
+/// How many bytes the installed packages take, from XBPS's own list.
+pub fn parse_sizes(text: &str, names: &HashSet<&str>) -> BTreeMap<String, u64> {
+    let mut found = BTreeMap::new();
+    let (mut name, mut next) = ("", false);
+    for l in text.lines() {
+        if next {
+            next = false;
+            if let Some(n) = l.trim().strip_prefix("<integer>").and_then(|l| l.strip_suffix("</integer>")).and_then(|n| n.parse().ok()) {
+                found.insert(name.to_string(), n);
+            }
+        } else if let Some(n) = l.strip_prefix("\t<key>").and_then(|l| l.strip_suffix("</key>")) {
+            name = if names.contains(n) { n } else { "" };
+        } else if !name.is_empty() && l == "\t\t<key>installed_size</key>" {
+            next = true;
+        }
+    }
+    found
+}
+
 /// The sources `xbps-query -L` shows with -1 packages.
 pub fn unreadable(text: &str) -> Vec<String> {
     text.lines()
@@ -196,6 +231,14 @@ impl Xbps {
 
     pub fn installed(&self) -> BTreeMap<String, Pkg> {
         parse_list(&self.local(&["-l"]).out).into_iter().map(|p| (p.name.clone(), p)).collect()
+    }
+
+    /// The exact sizes of installed packages, all read at once.
+    pub fn sizes(&self, names: &HashSet<&str>) -> BTreeMap<String, u64> {
+        let file = std::fs::read_dir(self.stamp())
+            .ok()
+            .and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("pkgdb-") && n.ends_with(".plist"))));
+        file.and_then(|f| std::fs::read_to_string(f).ok()).map(|t| parse_sizes(&t, names)).unwrap_or_default()
     }
 
     pub fn available(&self) -> Vec<Pkg> {
@@ -357,6 +400,18 @@ mod tests {
         assert_eq!(b, [("glibc".to_string(), "run-parts".to_string())]);
         let (p, l) = parse_waiting("hyprlock-0.9_1: broken, unresolvable shlib `libhypr.so.9'\n");
         assert_eq!((p, l), (vec!["hyprlock".to_string()], vec!["libhypr.so.9".to_string()]));
+    }
+
+    #[test]
+    fn what_is_missing() {
+        assert_eq!(parse_missing("MISSING: foo>=2.0_1\nERROR: Transaction aborted\n"), ["foo>=2.0_1"]);
+        assert_eq!((wanted_name("foo-bar>=2.0_1"), wanted_name("foo<3"), wanted_name("foo-2.0_1")), ("foo-bar", "foo", "foo"));
+    }
+
+    #[test]
+    fn sizes_come_from_the_list() {
+        let t = "<dict>\n\t<key>a</key>\n\t<dict>\n\t\t<key>installed_size</key>\n\t\t<integer>7996302</integer>\n\t</dict>\n\t<key>b</key>\n\t<dict>\n\t\t<key>installed_size</key>\n\t\t<integer>5</integer>\n\t</dict>\n</dict>\n";
+        assert_eq!(parse_sizes(t, &HashSet::from(["a", "c"])), BTreeMap::from([("a".to_string(), 7996302)]));
     }
 
     #[test]

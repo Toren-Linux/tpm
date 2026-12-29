@@ -32,7 +32,9 @@ if [ "$tool" = flatpak ]; then
 	esac
 	exit
 fi
-[ -e "$FAKE/says-$tool" ] && [[ " $* " != *" -n "* ]] && { cat "$FAKE/says-$tool" >&2; [ -e "$FAKE/once" ] && rm "$FAKE/says-$tool"; exit 1; }
+# tpm's copy of the system, to try holds on
+trial=; [[ $* =~ -r\ ([^ ]*/tpm-plan-[^ ]*) ]] && trial=${BASH_REMATCH[1]}
+[ -e "$FAKE/says-$tool" ] && [ -z "$trial" ] && [[ " $* " != *" -n "* ]] && { cat "$FAKE/says-$tool" >&2; [ -e "$FAKE/once" ] && rm "$FAKE/says-$tool"; exit 1; }
 repo=https://repo.invalid/voidlinux
 flags=" " names=()
 while [ $# -gt 0 ]; do
@@ -45,6 +47,7 @@ while [ $# -gt 0 ]; do
 	shift
 done
 has() { [[ $flags == *" $1 "* ]]; }
+held() { grep -qsx "$1" "$FAKE/held" ${trial:+"$trial/held"}; }
 version() { awk -v n="$1" '$1==n{print $2}' "$2"; }
 list=$FAKE/root/var/db/xbps/https___repo_invalid_voidlinux/x86_64-repodata
 case $tool in
@@ -54,9 +57,10 @@ xbps-query)
 	elif has -s; then awk '{print "[-] " $1 "-" $2 "  About " $1}' "$FAKE/repo"
 	elif has -l; then awk '{print "ii " $1 "-" $2 "  About " $1}' "$FAKE/installed"
 	elif has -m; then awk '$3=="manual"{print $1 "-" $2}' "$FAKE/installed"
-	elif has -H; then cat "$FAKE/held" 2>/dev/null
+	elif has -H; then sed 's/$/-1_1/' "$FAKE/held" 2>/dev/null
 	elif has -X; then grep " needs $n\$" "$FAKE/deps" | sed 's/ needs.*/-1_1/'
-	elif has -o; then echo "$n" | grep -q libnew && echo "lib-1_1: $n (regular file)"
+	elif has -x; then sed -n "s/^$n asks //p" "$FAKE/asks" 2>/dev/null
+	elif has -o; then [ -z "$trial" ] && echo "$n" | grep -q libnew && echo "lib-1_1: $n (regular file)"
 	else
 		f=$FAKE/installed; has -R && f=$FAKE/repo
 		v=$(version "$n" "$f"); [ -n "$v" ] || exit 2
@@ -67,10 +71,35 @@ xbps-query)
 xbps-install)
 	# like the real one: a list that is there is not fetched again
 	has -S && ! has -n && [ -d "${list%/*}" ] && [ ! -e "$list" ] && echo good >"$list"
-	[ -e "$FAKE/waiting" ] && has -u && ! [ -s "$FAKE/held" ] && { cat "$FAKE/waiting" >&2; plan=1; }
 	todo=()
 	if has -u; then
-		while read -r n v _; do new=$(version "$n" "$FAKE/repo"); [ -n "$new" ] && [ "$new" != "$v" ] && ! grep -qx "$n" "$FAKE/held" 2>/dev/null && todo+=("$n $new update"); done <"$FAKE/installed"
+		all=" ${names[*]} "
+		# a name brings all that depend on it
+		for n in "${names[@]}"; do all+="$(sed -n "s/ needs $n\$//p" "$FAKE/deps" | tr '\n' ' ') "; done
+		will=" "
+		while read -r n v _; do
+			new=$(version "$n" "$FAKE/repo")
+			[ -n "$new" ] && [ "$new" != "$v" ] || continue
+			[ ${#names[@]} = 0 ] || [[ $all == *" $n "* ]] || continue
+			if held "$n"; then todo+=("$n $new hold"); else todo+=("$n $new update"); will+="$n "; fi
+		done <"$FAKE/installed"
+		# its own new version comes before all others
+		if [[ $will == *" xbps "* ]] && [ "${names[*]}" != xbps ]; then
+			if has -n && [ ${#names[@]} = 0 ]; then todo=("xbps $(version xbps "$FAKE/repo") update"); will=" xbps "
+			else echo "ERROR: The 'xbps' package must be updated, please run \`xbps-install -u xbps\`" >&2; exit 16; fi
+		fi
+		# What does not fit ends it before there is a plan. libnew comes with lib.
+		while read -r l; do
+			case $l in
+			MISSING:*) [[ $will == *" editor "* && $will != *" lib "* ]] || continue ;;
+			*)
+				l1=${l%%:*} n=${l%%-[0-9]*}
+				if [ "$l1" = "$n-$(version "$n" "$FAKE/installed")" ]; then n=lib; fi
+				[[ $will == *" $n "* ]] || continue ;;
+			esac
+			echo "$l"; bad=1
+		done < <(cat "$FAKE/waiting" 2>/dev/null)
+		[ -n "$bad" ] && { echo "ERROR: Transaction aborted" >&2; exit 8; }
 	else
 		for n in "${names[@]}"; do
 			v=$(version "$n" "$FAKE/repo"); [ -n "$v" ] || { echo "ERROR: Package '$n' not found in repository pool." >&2; exit 2; }
@@ -78,11 +107,10 @@ xbps-install)
 			if has -f; then todo+=("$n $v reinstall"); else todo+=("$n $v install"); fi
 		done
 	fi
-	if has -n; then for t in "${todo[@]}"; do set -- $t; echo "$1-$2 $3 x86_64 $repo 5000 1000"; done; exit ${plan:-0}; fi
-	[ -n "$plan" ] && exit 8
+	if has -n; then for t in "${todo[@]}"; do set -- $t; echo "$1-$2 $3 x86_64 $repo 5000 1000"; done; exit 0; fi
 	has -D && exit 0
 	for t in "${todo[@]}"; do
-		set -- $t; why=auto; [[ " ${names[*]} " == *" $1 "* ]] && why=manual
+		set -- $t; [ "$3" = hold ] && continue; why=auto; [[ " ${names[*]} " == *" $1 "* ]] && why=manual
 		grep -v "^$1 " "$FAKE/installed" >"$FAKE/i"; echo "$1 $2 $why" >>"$FAKE/i"; mv "$FAKE/i" "$FAKE/installed"
 		echo "$1-$2: unpacking ..."
 	done
@@ -100,6 +128,8 @@ xbps-remove)
 	done
 	exit 0 ;;
 xbps-pkgdb)
-	if has unhold; then : >"$FAKE/held"; elif has hold; then printf '%s\n' "${names[@]}" >"$FAKE/held"; fi
+	if [ -n "$trial" ]; then printf '%s\n' "${names[@]}" >>"$trial/held"
+	elif has unhold; then for n in "${names[@]}"; do sed -i "/^$n\$/d" "$FAKE/held"; done
+	elif has hold; then printf '%s\n' "${names[@]}" >>"$FAKE/held"; fi
 	exit 0 ;;
 esac

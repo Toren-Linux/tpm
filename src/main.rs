@@ -8,6 +8,7 @@ mod look;
 mod names;
 mod plain;
 mod run;
+mod trial;
 mod ui;
 mod xbps;
 

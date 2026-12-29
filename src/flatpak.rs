@@ -72,13 +72,19 @@ pub fn details(id: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// Apps with something newer on Flathub.
+/// Apps with something newer on Flathub, and the runtimes they need, which are updated
+/// with them.
 pub fn updates() -> Vec<App> {
     if !here() {
         return Vec::new();
     }
-    within(&args(&["flatpak", "remote-ls", "--updates", "--app", "--columns=application,name,version"]), Duration::from_secs(20))
-        .map(|d| parse(&d.out, false))
+    within(&args(&["flatpak", "remote-ls", "--updates", "--columns=application,name,version"]), Duration::from_secs(20))
+        .map(|d| {
+            let mut v = parse(&d.out, false);
+            v.sort_by(|a, b| a.id.cmp(&b.id));
+            v.dedup_by(|a, b| a.id == b.id);
+            v
+        })
         .unwrap_or_default()
 }
 
