@@ -113,6 +113,21 @@ pub fn parse_waiting(text: &str) -> (Vec<String>, Vec<String>) {
     (pkgs, libs)
 }
 
+/// The sources `xbps-query -L` shows with -1 packages.
+pub fn unreadable(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            (f.next()? == "-1").then(|| f.next().map(String::from))?
+        })
+        .collect()
+}
+
+/// The folder XBPS keeps a source's list in.
+pub fn folder_of(url: &str) -> String {
+    url.replace(['/', ':', '.'], "_")
+}
+
 /// Where a repository's packages come from, in a few words.
 pub fn source(repo: &str) -> &'static str {
     let r = repo.to_ascii_lowercase();
@@ -197,6 +212,35 @@ impl Xbps {
                 Some((n, f.next()?.to_string()))
             })
             .collect()
+    }
+
+    /// Lists of packages that are here and cannot be read: the source's address and the
+    /// file. XBPS never fetches such a list again by itself, because its date is right.
+    pub fn broken(&self) -> Vec<(String, PathBuf)> {
+        let said = quiet(&self.cmd("query", &["-L"])).out;
+        let dirs: Vec<PathBuf> = std::fs::read_dir(self.stamp()).map(|d| d.flatten().map(|d| d.path()).collect()).unwrap_or_default();
+        unreadable(&said)
+            .into_iter()
+            .filter_map(|url| {
+                let dir = dirs.iter().find(|d| d.file_name().is_some_and(|n| n.to_string_lossy() == folder_of(&url)))?;
+                let list = std::fs::read_dir(dir).ok()?.flatten().map(|f| f.path()).find(|f| f.to_string_lossy().ends_with("-repodata"))?;
+                Some((url, list))
+            })
+            .collect()
+    }
+
+    /// Throws away the lists that cannot be read and fetches them again. Needs the
+    /// administrator. False if one is still unreadable.
+    pub fn heal(&self) -> bool {
+        let bad = self.broken();
+        if bad.is_empty() {
+            return true;
+        }
+        crate::ui::say("A list of packages was damaged. Fetching it again.");
+        let mut v = if self.needs_admin() { args(&["sudo"]) } else { Vec::new() };
+        v.extend(args(&["rm", "-f", "--"]));
+        v.extend(bad.iter().map(|b| b.1.to_string_lossy().into_owned()));
+        quiet(&v).ok && quiet(&self.admin("install", &["-S"])).ok && self.broken().is_empty()
     }
 
     /// The names in the repositories that are not Void's, with where they come from.
@@ -320,5 +364,12 @@ mod tests {
         assert_eq!(source("https://toren-linux.github.io/void-packages/current"), "Toren");
         assert_eq!(source("https://repo-fastly.voidlinux.org/current/nonfree"), "Void");
         assert_eq!(source("https://example.org/x"), "another source");
+    }
+
+    #[test]
+    fn a_damaged_list_is_found() {
+        let said = "   24 https://a.org/x (RSA signed)\n   -1 https://repo-fastly.voidlinux.org/current (RSA maybe-signed)\n";
+        assert_eq!(unreadable(said), ["https://repo-fastly.voidlinux.org/current"]);
+        assert_eq!(folder_of("https://repo-fastly.voidlinux.org/current"), "https___repo-fastly_voidlinux_org_current");
     }
 }

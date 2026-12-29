@@ -128,6 +128,11 @@ pub fn find(o: &Opts, words: &[String]) -> (Vec<Found>, bool) {
 
 pub fn search(o: &Opts, words: &[String]) -> i32 {
     let (found, answered) = find(o, words);
+    if o.wants(From::Xbps) {
+        for (url, _) in o.x.broken() {
+            warn(&format!("The list of packages from {} is damaged, so they are missing here. Fetch it again with: tpm update", source(&url)));
+        }
+    }
     if !answered {
         warn("Flathub did not answer in time, so its apps are missing here.");
     }

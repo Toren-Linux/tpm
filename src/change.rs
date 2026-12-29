@@ -33,13 +33,18 @@ fn agreed(o: &Opts, question: &str) -> Result<bool, i32> {
 }
 
 fn admin(x: &Xbps) -> Result<Option<Admin>, i32> {
-    if !x.needs_admin() {
-        return Ok(None);
+    let admin = if x.needs_admin() {
+        Some(Admin::ask().map_err(|e| {
+            warn(&e);
+            1
+        })?)
+    } else {
+        None
+    };
+    if !x.heal() {
+        warn("A list of packages is still damaged. Check the internet connection and try again.");
     }
-    Admin::ask().map(Some).map_err(|e| {
-        warn(&e);
-        1
-    })
+    Ok(admin)
 }
 
 /// Runs an XBPS change and shows one moving line instead of everything it says.
@@ -640,6 +645,11 @@ pub fn update(o: &Opts, names: &[String]) -> i32 {
         steps.retain(|s| !wait.contains(&s.name));
     }
     steps.retain(|s| s.action != "hold");
+    if steps.is_empty() && !o.plan && o.wants(From::Xbps) && !x.broken().is_empty() {
+        if let Err(c) = admin(x) {
+            return c;
+        }
+    }
     if steps.is_empty() && apps.is_empty() && wait.is_empty() {
         say(&format!("{} Everything is up to date.", good("Done:")));
         return 0;

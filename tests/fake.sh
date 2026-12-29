@@ -46,10 +46,11 @@ while [ $# -gt 0 ]; do
 done
 has() { [[ $flags == *" $1 "* ]]; }
 version() { awk -v n="$1" '$1==n{print $2}' "$2"; }
+list=$FAKE/root/var/db/xbps/https___repo_invalid_voidlinux/x86_64-repodata
 case $tool in
 xbps-query)
 	n=${names[0]}
-	if has -L; then echo "9 $repo (RSA signed)"
+	if has -L; then grep -qs bad "$list" && echo "-1 $repo (RSA maybe-signed)" || echo "9 $repo (RSA signed)"
 	elif has -s; then awk '{print "[-] " $1 "-" $2 "  About " $1}' "$FAKE/repo"
 	elif has -l; then awk '{print "ii " $1 "-" $2 "  About " $1}' "$FAKE/installed"
 	elif has -m; then awk '$3=="manual"{print $1 "-" $2}' "$FAKE/installed"
@@ -64,6 +65,8 @@ xbps-query)
 	fi
 	exit 0 ;;
 xbps-install)
+	# like the real one: a list that is there is not fetched again
+	has -S && ! has -n && [ -d "${list%/*}" ] && [ ! -e "$list" ] && echo good >"$list"
 	[ -e "$FAKE/waiting" ] && has -u && ! [ -s "$FAKE/held" ] && { cat "$FAKE/waiting" >&2; plan=1; }
 	todo=()
 	if has -u; then

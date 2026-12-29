@@ -302,3 +302,21 @@ fn wrong_use_is_explained() {
     assert!(w.run("help").1.contains("tpm install NAME"));
     assert!(w.run("").1.contains("tpm install NAME"));
 }
+
+#[test]
+fn a_damaged_list_is_fetched_again() {
+    for line in ["update -y", "install -y painter", "repair"] {
+        let w = World::new();
+        let dir = w.dir.join("root/var/db/xbps/https___repo_invalid_voidlinux");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("x86_64-repodata"), "bad").unwrap();
+        let (_, out) = w.root("search painter");
+        assert!(out.contains("is damaged") && out.contains("tpm update"), "{out}");
+        assert_eq!(fs::read_to_string(dir.join("x86_64-repodata")).unwrap(), "bad", "a search changes nothing");
+        let (code, out) = w.root(line);
+        assert_eq!(code, 0, "{line}: {out}");
+        assert!(out.contains("Fetching it again"), "{line}: {out}");
+        assert_eq!(fs::read_to_string(dir.join("x86_64-repodata")).unwrap(), "good\n", "{line}");
+        assert!(!w.root("search painter").1.contains("damaged"));
+    }
+}
