@@ -76,6 +76,7 @@ pub fn ahead(x: &Xbps, plan: &[Step]) -> Option<Got> {
         .spawn()
         .ok()?;
     let line = Progress::new();
+    line.step(&format!("Downloading {} packages, {}", wanted.len(), size(all - already.min(all))));
     while matches!(child.try_wait(), Ok(None)) {
         std::thread::sleep(Duration::from_millis(150));
         let now = have_now();

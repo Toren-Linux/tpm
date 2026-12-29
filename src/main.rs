@@ -47,6 +47,7 @@ Options
   -y, --yes              agree without being asked
   -n, --plan             show the plan and change nothing
   -a, --all              show everything
+  --no-snapshot          update without Toren's snapshot
   --from SOURCE          only void, flathub or mise
   --repo URL             only this XBPS repository
   --root FOLDER          work on the system in that folder
@@ -58,6 +59,8 @@ pub struct Opts {
     pub plan: bool,
     pub all: bool,
     pub from: Option<From>,
+    /// Whoever runs tpm took one already.
+    pub no_snapshot: bool,
     pub x: xbps::Xbps,
 }
 
@@ -87,6 +90,7 @@ fn read(argv: Vec<String>) -> Result<(Opts, Vec<String>), String> {
             "-y" | "--yes" => o.yes = true,
             "-n" | "--plan" | "--dry-run" => o.plan = true,
             "-a" | "--all" => o.all = true,
+            "--no-snapshot" => o.no_snapshot = true,
             // -flatpak, -mise and -repo are what `toren pkg` calls them
             "-flatpak" | "--flatpak" => o.from = Some(From::Flathub),
             "-mise" | "--mise" => o.from = Some(From::Mise),

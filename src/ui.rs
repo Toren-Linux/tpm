@@ -140,6 +140,11 @@ impl Progress {
             let _ = io::stdout().flush();
         }
     }
+    /// Like show, and a line of its own where nothing can be written over: a program
+    /// that runs tpm, like `toren update`, shows it.
+    pub fn step(&self, text: &str) {
+        if self.on { self.show(text) } else { say(text) }
+    }
     pub fn clear(&self) {
         if self.on {
             let _ = write!(io::stdout(), "\r\x1b[2K");

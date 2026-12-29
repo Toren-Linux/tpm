@@ -73,7 +73,7 @@ fn work(argv: &[String], total: usize) -> Done {
             if l.contains(": unpacking") || l.contains(": updating to") || l.starts_with("Removing `") {
                 n += 1;
                 let who = l.split('`').nth(1).and_then(|p| split(p.trim_end_matches(['\'', '.', ' ']))).map(|p| p.0.to_string()).or_else(|| name(l));
-                line.show(&format!("{} of {}  {}", n.min(total.max(1)), total.max(1), who.unwrap_or_default()));
+                line.step(&format!("{} of {}  {}", n.min(total.max(1)), total.max(1), who.unwrap_or_default()));
             } else if l.contains(": configuring") {
                 line.show(&format!("Setting up {}", name(l).unwrap_or_default()));
             } else if l.starts_with("[*] Verifying") {
@@ -680,7 +680,8 @@ pub fn update(o: &Opts, names: &[String]) -> i32 {
             Ok(a) => a,
             Err(c) => return c,
         };
-        let snapshot = match snapshot(x) {
+        let taken = if o.no_snapshot { Ok(String::new()) } else { snapshot(x) };
+        let snapshot = match taken {
             Ok(s) => s,
             Err(e) => {
                 warn(&format!("No snapshot could be taken: {e}"));

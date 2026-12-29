@@ -320,3 +320,18 @@ fn a_damaged_list_is_fetched_again() {
         assert!(!w.root("search painter").1.contains("damaged"));
     }
 }
+
+#[test]
+fn toren_update_can_run_it() {
+    let w = World::new();
+    symlink(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake.sh"), w.dir.join("bin/toren")).unwrap();
+    w.put("repo", "glibc 1_1\nlib 2_1\neditor 2_1\n");
+    let (code, out) = w.run("update -y --from void --no-snapshot");
+    assert_eq!(code, 0, "{out}");
+    // Toren reads these lines
+    assert!(out.contains("Done: 2 updated in "), "{out}");
+    assert!(out.contains("Downloading 2 packages") && out.contains("2 of 2  "), "{out}");
+    assert!(!w.get("log").contains("snapshot") && !w.get("log").contains("flatpak"), "{}", w.get("log"));
+    let (code, out) = w.run("update -y --from void --no-snapshot");
+    assert!(code == 0 && out.contains("Done: Everything is up to date."), "{out}");
+}
