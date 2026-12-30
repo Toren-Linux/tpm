@@ -42,7 +42,7 @@ pub fn details(text: &str) -> Vec<String> {
 }
 
 pub fn explain(doing: &str, text: &str) {
-    crate::ui::warn(&why(text).unwrap_or_else(|| format!("{doing} did not work. This is what XBPS said:")));
+    crate::ui::fail(&why(text).unwrap_or_else(|| format!("{doing} did not work. This is what XBPS said:")));
     for l in details(text) {
         crate::ui::warn(&format!("  {l}"));
     }

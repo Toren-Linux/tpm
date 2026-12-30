@@ -99,6 +99,7 @@ pub fn within(argv: &[String], limit: Duration) -> Option<Done> {
 
 /// Runs it with the terminal, so it can show and ask what it likes.
 pub fn shown(argv: &[String]) -> i32 {
+    crate::ui::settle();
     match Command::new(&argv[0]).args(&argv[1..]).status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
@@ -150,7 +151,7 @@ impl Admin {
         if have("sudo").is_none() {
             return Err("This needs administrator rights, and sudo is not installed.".into());
         }
-        if shown(&args(&["sudo", "-v", "-p", "Your password: "])) != 0 {
+        if shown(&args(&["sudo", "-v", "-p", &format!("{}Your password: ", crate::ui::margin())])) != 0 {
             return Err("The password was not accepted, so nothing was changed.".into());
         }
         let stop = Arc::new(AtomicBool::new(false));

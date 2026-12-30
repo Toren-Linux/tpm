@@ -4,7 +4,7 @@
 use crate::history::{self, Change};
 use crate::names::{short, vital, From};
 use crate::run::{args, begin, have, lines, quiet, shown, stopped, Admin, Done};
-use crate::ui::{ask, bold, dim, good, say, size, warn, wrap, Answer, Progress};
+use crate::ui::{accent, ask, bad, bold, busy, dim, done, fancy, gap, good, part, say, size, table, warn, wrap, Answer, Progress};
 use crate::trial::Trial;
 use crate::xbps::{parse_breaks, parse_missing, parse_plan, parse_waiting, source, split, wanted_name, Step, Xbps};
 use crate::{fetch, flatpak, look, plain, Opts};
@@ -12,6 +12,14 @@ use std::time::Instant;
 
 fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The name, or how many there are.
+fn one_or_many(names: &[String]) -> String {
+    match names {
+        [one] => one.clone(),
+        v => plural(v.len(), "package"),
+    }
 }
 
 /// Asks, unless this is only a look at the plan. True to go on.
@@ -60,7 +68,7 @@ fn work(argv: &[String], total: usize) -> Done {
     let argv = &argv;
     let line = Progress::new();
     let (mut n, mut notes, mut in_note) = (0, Vec::new(), false);
-    let done = lines(argv, |l| {
+    let result = lines(argv, |l| {
         let name = |l: &str| split(l.split([':', ' ']).next().unwrap_or("")).map(|p| p.0.to_string());
         if l.contains(": post-install message:") {
             in_note = true;
@@ -74,7 +82,7 @@ fn work(argv: &[String], total: usize) -> Done {
             if l.contains(": unpacking") || l.contains(": updating to") || l.starts_with("Removing `") {
                 n += 1;
                 let who = l.split('`').nth(1).and_then(|p| split(p.trim_end_matches(['\'', '.', ' ']))).map(|p| p.0.to_string()).or_else(|| name(l));
-                line.step(&format!("{} of {}  {}", n.min(total.max(1)), total.max(1), who.unwrap_or_default()));
+                line.count(n.min(total.max(1)), total.max(1), &who.unwrap_or_default());
             } else if l.contains(": configuring") {
                 line.show(&format!("Setting up {}", name(l).unwrap_or_default()));
             } else if l.starts_with("[*] Verifying") {
@@ -85,10 +93,10 @@ fn work(argv: &[String], total: usize) -> Done {
         }
     });
     line.clear();
-    if done.ok {
+    if result.ok {
         notes.iter().for_each(|l| say(l));
     }
-    done
+    result
 }
 
 struct Plan {
@@ -135,26 +143,62 @@ fn names_of(o: &Opts, mut v: Vec<String>) {
     }
 }
 
+/// One package a line, with its mark, versions and size.
+fn rows(o: &Opts, steps: &[&Step]) {
+    const MOST: usize = 20;
+    if steps.len() > MOST && !o.all {
+        return names_of(o, steps.iter().map(|s| label(s)).collect());
+    }
+    let short = |v: &str| v.split('_').next().unwrap_or("").to_string();
+    let changes = |s: &Step| matches!(s.action.as_str(), "update" | "downgrade");
+    let here = if steps.iter().any(|s| changes(s)) { o.x.installed() } else { Default::default() };
+    let mut steps = steps.to_vec();
+    steps.sort_by_key(|s| s.name.to_lowercase());
+    let mark = match steps.first().map(|s| s.action.as_str()) {
+        Some("remove") => bad("−"),
+        Some("install") => good("+"),
+        _ => accent("↑"),
+    };
+    let row = |s: &&Step| {
+        let version = match here.get(&s.name).filter(|_| changes(s)) {
+            // a new build of the same version
+            Some(old) if short(&old.version) == short(&s.version) => format!("{} → {}", old.version, s.version),
+            Some(old) => format!("{} → {}", short(&old.version), short(&s.version)),
+            None => short(&s.version),
+        };
+        // alone, its size is the total below
+        let bytes = if s.action == "remove" { s.installed_size } else { s.download };
+        [s.name.clone(), version, if steps.len() > 1 { size(bytes) } else { String::new() }]
+    };
+    table(&mark, &steps.iter().map(row).collect::<Vec<_>>());
+}
+
+fn label(s: &Step) -> String {
+    format!("{} {}", s.name, s.version.split('_').next().unwrap_or(""))
+}
+
 fn show_steps(o: &Opts, steps: &[Step], asked: &[String]) {
     let pick = |action: &str| steps.iter().filter(|s| s.action == action).collect::<Vec<_>>();
-    let label = |s: &Step| format!("{} {}", s.name, s.version.split('_').next().unwrap_or(""));
     let new = pick("install");
     let (mine, others): (Vec<&Step>, Vec<&Step>) = new.into_iter().partition(|s| asked.is_empty() || asked.contains(&s.name));
     if !mine.is_empty() {
-        say(&bold("Install"));
-        for s in &mine {
+        part("Install");
+        if fancy() {
+            rows(o, &mine);
+        }
+        for s in mine.iter().filter(|_| !fancy()) {
             say(&format!("  {}  {}", label(s), dim(&format!("from {}", source(&s.repo)))));
         }
     }
     if !others.is_empty() {
-        say(&bold(&format!("With {} it needs", plural(others.len(), "package"))));
-        names_of(o, others.iter().map(|s| label(s)).collect());
+        part(&format!("With {} it needs", plural(others.len(), "package")));
+        if fancy() { rows(o, &others) } else { names_of(o, others.iter().map(|s| label(s)).collect()) }
     }
     for (action, title) in [("update", "Update"), ("downgrade", "Go back to an older version"), ("reinstall", "Install again"), ("remove", "Remove")] {
         let v = pick(action);
         if !v.is_empty() {
-            say(&bold(title));
-            names_of(o, v.iter().map(|s| label(s)).collect());
+            part(title);
+            if fancy() { rows(o, &v) } else { names_of(o, v.iter().map(|s| label(s)).collect()) }
         }
     }
 }
@@ -247,16 +291,20 @@ fn carry_out(o: &Opts, p: &Plan, flags: &[&str], names: &[String], what: &str, s
         }
         return 1;
     }
-    let mut parts = Vec::new();
-    for (n, w) in [(change.added.len(), "installed"), (change.updated.len(), "updated"), (change.removed.len(), "removed")] {
-        if n > 0 {
-            parts.push(format!("{n} {w}"));
+    let (mut parts, mut words) = (Vec::new(), Vec::new());
+    let updated = change.updated.iter().map(|u| u.0.clone()).collect();
+    for (v, w) in [(change.added, "installed"), (updated, "updated"), (change.removed, "removed")] {
+        if !v.is_empty() {
+            parts.push(format!("{} {w}", v.len()));
+            words.push(format!("{} {w}", one_or_many(&v)));
         }
     }
     if parts.is_empty() {
         parts.push("finished".into());
+        words.push("Finished".into());
     }
-    say(&format!("{} {} {}", good("Done:"), parts.join(", "), dim(&format!("in {:.1} s", start.elapsed().as_secs_f64()))));
+    let took = dim(&format!("in {:.1} s", start.elapsed().as_secs_f64()));
+    done(&format!("{} {} {took}", good("Done:"), parts.join(", ")), &format!("{} {took}", words.join(", ")));
     0
 }
 
@@ -358,6 +406,7 @@ pub fn install(o: &Opts, names: &[String]) -> i32 {
         match plan(&o.x, &[], &want) {
             Ok(found) => {
                 show_steps(o, &found.steps, &want);
+                gap();
                 say(&look::total(found.steps.iter().map(|s| s.download).sum(), disk(&o.x, &found.steps)));
                 if let Some(problem) = too_big(&o.x, &found.steps) {
                     warn(&problem);
@@ -373,7 +422,7 @@ pub fn install(o: &Opts, names: &[String]) -> i32 {
     }
     if !apps.is_empty() {
         flatpak::add_flathub();
-        say(&bold("Install from Flathub"));
+        part("Install from Flathub");
         for id in &apps {
             let d = flatpak::details(id);
             if d.is_empty() {
@@ -385,7 +434,7 @@ pub fn install(o: &Opts, names: &[String]) -> i32 {
         }
     }
     if !w.mise.is_empty() {
-        say(&bold("Install with mise, for you only"));
+        part("Install with mise, for you only");
         say(&wrap(&w.mise, 2));
     }
     match agreed(o, "Install?") {
@@ -501,15 +550,16 @@ pub fn remove(o: &Opts, names: &[String]) -> i32 {
             }
         }
         show_steps(o, &steps, &packages);
+        gap();
         say(&format!("Frees {}", size(steps.iter().map(|s| s.installed_size).sum())));
     }
     if !apps.is_empty() {
-        say(&bold("Remove from Flathub's apps"));
+        part("Remove from Flathub's apps");
         say(&wrap(&apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>(), 2));
         say(&dim("  Their settings and files are kept."));
     }
     if !tools.is_empty() {
-        say(&bold("Remove from mise"));
+        part("Remove from mise");
         say(&wrap(&tools, 2));
     }
     match agreed(o, "Remove?") {
@@ -563,7 +613,7 @@ fn take_out(o: &Opts, names: &[String], what: &str) -> i32 {
         plain::explain(&format!("“{what}”"), &d.all());
         return 1;
     }
-    say(&format!("{} {} removed", good("Done:"), change.removed.len()));
+    done(&format!("{} {} removed", good("Done:"), change.removed.len()), &format!("{} removed", one_or_many(&change.removed)));
     0
 }
 
@@ -626,7 +676,7 @@ fn without_waiting(x: &Xbps, first: &Done) -> Result<(Vec<Step>, Vec<String>), S
     if parse_waiting(&said).0.is_empty() && parse_breaks(&said).is_empty() && parse_missing(&said).is_empty() {
         return Err(said);
     }
-    say(&dim("Some packages have to wait. Planning without them"));
+    busy("Some packages have to wait. Planning without them");
     let trial = Trial::new(x)?;
     let theirs = held_back(x);
     let mut wait: Vec<String> = Vec::new();
@@ -680,7 +730,7 @@ pub fn update(o: &Opts, names: &[String]) -> i32 {
             return 1;
         }
     }
-    say(&dim("Looking for updates"));
+    busy("Looking for updates");
     let mut flags = vec!["-M", "-n", "-u"];
     let names_ref: Vec<&str> = names.iter().map(String::as_str).collect();
     flags.extend(&names_ref);
@@ -719,7 +769,8 @@ pub fn update(o: &Opts, names: &[String]) -> i32 {
         say(&dim(&format!("Held back by you: {}. Let go with: tpm unhold {}", theirs.join(" "), theirs.join(" "))));
     }
     if steps.is_empty() && apps.is_empty() && wait.is_empty() {
-        say(&format!("{} Everything{} is up to date.", good("Done:"), if theirs.is_empty() { "" } else { " else" }));
+        let text = format!("Everything{} is up to date.", if theirs.is_empty() { "" } else { " else" });
+        done(&format!("{} {text}", good("Done:")), &text);
         return 0;
     }
     show_steps(o, &steps, &[]);
@@ -727,14 +778,15 @@ pub fn update(o: &Opts, names: &[String]) -> i32 {
         say(&dim("The package tools come first. The other updates are shown after that."));
     }
     if !wait.is_empty() {
-        say(&bold("Wait until their source has caught up"));
+        part("Wait until their source has caught up");
         say(&wrap(&wait, 2));
     }
     if !apps.is_empty() && !tools_first {
-        say(&bold("Update from Flathub"));
+        part("Update from Flathub");
         say(&wrap(&apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>(), 2));
     }
     if !steps.is_empty() {
+        gap();
         say(&look::total(steps.iter().map(|s| s.download).sum(), disk(x, &steps)));
         if let Some(problem) = too_big(x, &steps) {
             warn(&problem);
@@ -816,7 +868,7 @@ fn snapshot(x: &Xbps) -> Result<String, String> {
     if !x.root.is_empty() || have("toren").is_none() || !btrfs() {
         return Ok(String::new());
     }
-    say(&dim("Taking a snapshot"));
+    busy("Taking a snapshot");
     let d = quiet(&args(&["sudo", "toren", "snapshot", "create", "--reason", "update"]));
     if !d.ok {
         return Err(plain::details(&d.all()).last().cloned().unwrap_or_default());
@@ -846,7 +898,7 @@ pub fn past(o: &Opts) -> i32 {
             line.push_str(&dim("  undone"));
         }
         say(&line);
-        for (mark, v) in [("+", &e.change.added), ("-", &e.change.removed)] {
+        for (mark, v) in [(good("+"), &e.change.added), (bad("-"), &e.change.removed)] {
             if !v.is_empty() {
                 let some: Vec<String> = v.iter().take(12).cloned().collect();
                 let more = if v.len() > 12 { format!(" and {} more", v.len() - 12) } else { String::new() };
@@ -856,7 +908,7 @@ pub fn past(o: &Opts) -> i32 {
         if !e.change.updated.is_empty() {
             let some: Vec<String> = e.change.updated.iter().take(6).map(|(n, a, b)| format!("{n} {a} → {b}")).collect();
             let more = if e.change.updated.len() > 6 { format!(" and {} more", e.change.updated.len() - 6) } else { String::new() };
-            say(&format!("      ↑ {}{more}", some.join(", ")));
+            say(&format!("      {} {}{more}", accent("↑"), some.join(", ")));
         }
     }
     say(&dim("\nGo back one step with: tpm undo"));
@@ -954,11 +1006,12 @@ fn undo_packages(o: &Opts, e: &history::Entry) -> Result<bool, i32> {
         return Ok(true);
     }
     if !out.is_empty() {
-        say(&bold("Remove"));
+        part("Remove");
         say(&wrap(&out, 2));
     }
     if let Some(p) = &p {
         show_steps(o, &p.steps, &back);
+        gap();
         say(&look::total(p.steps.iter().map(|s| s.download).sum(), disk(&o.x, &p.steps)));
     }
     if !agreed(o, "Undo?")? {
@@ -1014,16 +1067,18 @@ pub fn clean(o: &Opts) -> i32 {
         return 0;
     }
     if !left.is_empty() {
-        say(&bold("Remove packages that nothing needs"));
+        part("Remove packages that nothing needs");
         say(&wrap(&left.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), 2));
         say(&dim("  To keep one: tpm keep NAME"));
     }
     if !outdated.is_empty() {
+        gap();
         say(&format!("{} {}", bold("Delete old downloads"), dim(&plural(outdated.iter().filter(|f| f.ends_with(".xbps")).count(), "package"))));
     }
     if cut > 0 {
-        say(&bold("Delete unfinished downloads"));
+        part("Delete unfinished downloads");
     }
+    gap();
     say(&format!("Frees about {}", size(bytes + cut + left.iter().map(|s| s.installed_size).sum::<u64>())));
     match agreed(o, "Clean?") {
         Ok(true) => {}
@@ -1055,12 +1110,12 @@ pub fn clean(o: &Opts) -> i32 {
     if !left.is_empty() {
         return take_out(o, &left.into_iter().map(|s| s.name).collect::<Vec<_>>(), "clean");
     }
-    say(&good("Done."));
+    done(&good("Done."), "Cleaned");
     0
 }
 
 /// An XBPS command for some packages, as administrator, with its result in words.
-fn simple(o: &Opts, tool: &str, flags: &[&str], names: &[String], doing: &str, done: &str) -> i32 {
+fn simple(o: &Opts, tool: &str, flags: &[&str], names: &[String], doing: &str, then: &str) -> i32 {
     if o.plan {
         say(&format!("Would run: {}", o.x.cmd(tool, flags).into_iter().chain(names.iter().cloned()).collect::<Vec<_>>().join(" ")));
         return 0;
@@ -1081,7 +1136,7 @@ fn simple(o: &Opts, tool: &str, flags: &[&str], names: &[String], doing: &str, d
         plain::explain(doing, &d.all());
         return 1;
     }
-    say(done);
+    done(then, then);
     0
 }
 
@@ -1168,6 +1223,7 @@ pub fn download(o: &Opts, names: &[String]) -> i32 {
         return 0;
     }
     show_steps(o, &p.steps, names);
+    gap();
     say(&look::total(p.steps.iter().map(|s| s.download).sum(), 0));
     match agreed(o, "Download?") {
         Ok(true) => {}
@@ -1186,7 +1242,8 @@ pub fn download(o: &Opts, names: &[String]) -> i32 {
         plain::explain("The download", &d.all());
         return 1;
     }
-    say(&format!("{} The packages are in {}. tpm install uses them.", good("Done."), o.x.path("/var/cache/xbps").display()));
+    let text = format!("The packages are in {}. tpm install uses them.", o.x.path("/var/cache/xbps").display());
+    done(&format!("{} {text}", good("Done.")), &text);
     0
 }
 
@@ -1195,14 +1252,14 @@ pub fn check(o: &Opts, names: &[String]) -> i32 {
         Ok(a) => a,
         Err(c) => return c,
     };
-    say(&dim("Comparing every file with its package"));
+    busy("Comparing every file with its package");
     let mut v = o.x.admin("pkgdb", if names.is_empty() { &["-a"] } else { &[] });
     v.extend(names.iter().cloned());
     let d = lines(&v, |_| {});
     let text = d.all();
     let problems: Vec<&str> = text.lines().filter(|l| l.contains("ERROR") || l.contains("missing") || l.contains("mismatch") || l.contains("not installed")).collect();
     if problems.is_empty() && d.ok {
-        say(&format!("{} Every package is whole.", good("Done:")));
+        done(&format!("{} Every package is whole.", good("Done:")), "Every package is whole.");
         return 0;
     }
     let mut damaged: Vec<String> = problems.iter().filter_map(|l| l.trim_start_matches("ERROR: ").split([':', ' ']).next().map(|n| split(n).map(|p| p.0).unwrap_or(n).to_string())).collect();

@@ -173,6 +173,23 @@ fn go(argv: Vec<String>) -> i32 {
     }
     let several = |f: fn(&Opts, &[String]) -> i32| if rest.is_empty() { usage(&format!("tpm {verb} needs a name.")) } else { f(&o, rest) };
     let one = |f: fn(&Opts, &str) -> i32| if rest.len() == 1 { f(&o, &rest[0]) } else { usage(&format!("tpm {verb} needs one name.")) };
+    let title = match verb {
+        "install" | "add" => "Install",
+        "remove" | "uninstall" => "Remove",
+        "update" | "upgrade" => "Update",
+        "reinstall" => "Install again",
+        "undo" => "Undo",
+        "clean" => "Clean",
+        "check" => "Check",
+        "repair" => "Repair",
+        "download" => "Download",
+        _ => "",
+    };
+    // wrong use is only explained
+    let named = !rest.is_empty() || !matches!(verb, "install" | "add" | "remove" | "uninstall" | "reinstall" | "download");
+    if !title.is_empty() && named {
+        ui::heading(title);
+    }
     match verb {
         "search" | "find" => several(look::search),
         "install" | "add" => several(change::install),
