@@ -30,16 +30,16 @@ The tools that build packages (`xbps-create`, `xbps-rindex` and others) have no 
 
 ## How it behaves
 
-- Nothing is downloaded or changed before you agree. In scripts, `-y` agrees; without it `tpm` changes nothing and ends with an error. `-n` only shows the plan.
+- Nothing is downloaded or changed before you agree. In scripts, `-y` agrees; without it `tpm` changes nothing and ends with an error. `-n` only shows the plan. `-a` shows all rows.
 - The plan is XBPS's own dry run.
-- Up to 8 packages are downloaded at once into XBPS's folder. XBPS checks the signature of each before it uses it, and fetches what is missing.
+- When two or more HTTPS packages need fetching, up to 8 are downloaded at once into `~/.cache/toren/tpm` (`$XDG_CACHE_HOME`) and copied into XBPS's folder. XBPS checks the signature of each before it uses it, and fetches what is missing.
 - The lists of packages are fetched again when they are over an hour old or something is not found. An update always fetches them.
 - When some packages have to wait for others in their source, `update` leaves them out and does the rest. To plan that, it tries the holds on a copy of XBPS's list in the temporary folder, not on the system. What you hold back stays held.
 - When XBPS itself has a new version, that is installed first. The other updates are shown, and asked about, after it.
 - What the computer needs to start, sign in or install anything cannot be removed, and `clean` leaves it alone.
-- When a name is in Void and on Flathub, Void's is taken. A few short names, like `spotify` and `steam`, mean the Flathub app. `--from flathub` or the full id chooses.
+- When a name is in Void and on Flathub, Void's is taken. A few short names, like `spotify` and `steam`, mean the Flathub app, and a few like `lazygit` and `node` mean `mise` tools. `--from void`, `--from flathub`, `--from mise` or the full id chooses.
 - `undo` cannot take an update back: older versions are not kept. It names the snapshot from before it, if there is one.
-- The history is in `~/.local/state/toren/tpm`. Changes made without `tpm` are not in it.
+- The history is in `~/.local/state/toren/tpm` (`$XDG_STATE_HOME`). Changes made without `tpm` are not in it.
 
 ## Build and test
 
